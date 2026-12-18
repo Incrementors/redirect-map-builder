@@ -3,5 +3,6 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-12-01",
   "compatibility_flags": ["nodejs_compat"],
-  "observability": { "enabled": true }
+  "observability": { "enabled": true },
+  "vars": { "PUBLIC_URL": "https://redirect.incrementors.com" }
 }

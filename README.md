@@ -2,8 +2,8 @@
 
 A remote MCP connector for Claude, built on Cloudflare Workers. It has no sign-in, no database and no outside requests.
 
-**Connector URL:** `https://redirect-map-builder.cosec-hrms.workers.dev/mcp`  
-**Docs:** https://redirect-map-builder.cosec-hrms.workers.dev/ · **Privacy:** https://redirect-map-builder.cosec-hrms.workers.dev/privacy
+**Connector URL:** `https://redirect.incrementors.com/mcp`  
+**Docs:** https://redirect.incrementors.com/ · **Privacy:** https://redirect.incrementors.com/privacy
 
 - `map_redirects`: matches old URLs to new URLs (exact, same path in a different format, same slug, similar words, parent section), with a 0–100 confidence score
 - `check_redirect_chains`: finds chains, loops, self-redirects and conflicts, and returns a flattened list

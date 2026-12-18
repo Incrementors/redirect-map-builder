@@ -12,6 +12,11 @@ import {
 } from "./logic";
 import { docsPage, privacyPage } from "./pages";
 
+interface Env {
+  /** Public address shown in the docs, e.g. https://redirect.incrementors.com */
+  PUBLIC_URL?: string;
+}
+
 const VERSION = "0.1.0";
 const MAX_ROWS_SHOWN = 300;
 
@@ -228,7 +233,7 @@ function buildServer(): McpServer {
 const mcp = createMcpHandler(() => buildServer(), { route: "/mcp" });
 
 export default {
-  async fetch(request: Request, env: unknown, ctx: ExecutionContext): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/mcp") return mcp(request, env, ctx);
     if (request.method !== "GET" && request.method !== "HEAD") return new Response("Method not allowed", { status: 405 });
@@ -241,9 +246,10 @@ export default {
           "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:",
         },
       });
-    if (url.pathname === "/" || url.pathname === "/docs") return html(docsPage(url.origin));
+    const publicUrl = (env.PUBLIC_URL || url.origin).replace(/\/+$/, "");
+    if (url.pathname === "/" || url.pathname === "/docs") return html(docsPage(publicUrl));
     if (url.pathname === "/privacy") return html(privacyPage());
     if (url.pathname === "/health") return Response.json({ ok: true, version: VERSION });
     return new Response("Not found", { status: 404 });
   },
-} satisfies ExportedHandler;
+} satisfies ExportedHandler<Env>;
