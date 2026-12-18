@@ -1,7 +1,7 @@
 // Public docs and privacy pages, served by the same Worker.
 // Fill these two in before deploying.
 export const PUBLISHER = "Incrementors";
-export const CONTACT_EMAIL = "support@example.com"; // TODO: a real support inbox on your own domain
+export const CONTACT_EMAIL = "systems@incrementors.com";
 const UPDATED = "18 December 2026";
 
 const shell = (title: string, body: string) => `<!doctype html>
