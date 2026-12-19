@@ -17,7 +17,9 @@ interface Env {
   PUBLIC_URL?: string;
 }
 
-const VERSION = "0.2.0";
+const VERSION = "0.2.1";
+/** The connector's own icon (same file as brand/icon-512.png), announced in the server details. */
+const ICON_URL = "https://redirect.incrementors.com/icon-512.png";
 const MAX_ROWS_SHOWN = 300;
 
 const readOnly = (title: string) => ({
@@ -57,7 +59,13 @@ const redirectSchema = z.object({
 });
 
 function buildServer(): McpServer {
-  const server = new McpServer({ name: "redirect-map-builder", version: VERSION });
+  const server = new McpServer({
+    name: "redirect-map-builder",
+    title: "Redirect Map Builder",
+    version: VERSION,
+    websiteUrl: "https://redirect.incrementors.com/",
+    icons: [{ src: ICON_URL, mimeType: "image/png", sizes: ["512x512"] }],
+  });
 
   server.registerTool(
     "map_redirects",

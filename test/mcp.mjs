@@ -13,6 +13,12 @@ const check = (ok, label) => {
   if (!ok) failures++;
 };
 
+const info = client.getServerVersion();
+check(
+  info?.title === "Redirect Map Builder" && info?.icons?.[0]?.src === "https://redirect.incrementors.com/icon-512.png",
+  "server details announce the title and the 512 icon",
+);
+
 const { tools } = await client.listTools();
 check(tools.length === 3, `3 tools listed (${tools.map((t) => t.name).join(", ")})`);
 for (const t of tools) {

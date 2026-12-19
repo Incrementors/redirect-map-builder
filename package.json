@@ -1,6 +1,6 @@
 {
   "name": "redirect-map-builder",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "description": "Redirect Map Builder: a remote MCP connector that matches old URLs to new URLs, checks redirect chains and exports server rules.",
   "type": "module",
