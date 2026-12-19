@@ -3,6 +3,7 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-12-01",
   "compatibility_flags": ["nodejs_compat"],
+  "assets": { "directory": "./public" },
   "observability": { "enabled": true },
   "vars": { "PUBLIC_URL": "https://redirect.incrementors.com" }
 }

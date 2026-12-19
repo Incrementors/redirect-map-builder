@@ -1,3 +1,5 @@
+<img src="brand/logo-horizontal-light.png" alt="Redirect Map Builder by Incrementors" width="420">
+
 # Redirect Map Builder
 
 A remote MCP connector for Claude, built on Cloudflare Workers. It has no sign-in, no database and no outside requests.
@@ -14,6 +16,8 @@ A remote MCP connector for Claude, built on Cloudflare Workers. It has no sign-i
 - `src/logic.ts`: matching, chain check and export (pure functions)
 - `src/index.ts`: MCP server (`/mcp`), plus `/`, `/privacy` and `/health`
 - `src/pages.ts`: docs and privacy pages (set `CONTACT_EMAIL` before deploying)
+- `public/`: favicon, icons and header logo served by the Worker
+- `brand/`: the full logo set, built by `brand-src/build.mjs`
 
 ## Run and test
 

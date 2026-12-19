@@ -105,9 +105,9 @@ const sample = [
 test("export: apache", () => {
   const r = exportRules(sample, "apache");
   console.log(r.content);
-  assert.match(r.content, /RewriteRule \^old%20page\\\.html\/\?\$ \/new-page \[R=301,L,NC\]/);
+  assert.match(r.content, /RewriteRule \^old\\x20page\\\.html\/\?\$ \/new-page \[R=301,L,NE\]/);
   assert.match(r.content, /RewriteCond %\{QUERY_STRING\} \^id=7\$/);
-  assert.match(r.content, /\[R=301,L,NC,QSD\]/);
+  assert.match(r.content, /\[R=301,L,NE,QSD\]/);
   assert.match(r.content, /RewriteRule \^gone\/\?\$ - \[G,L\]/);
   assert.equal(r.count, 4);
 });
@@ -115,7 +115,7 @@ test("export: apache", () => {
 test("export: nginx", () => {
   const r = exportRules(sample, "nginx");
   console.log(r.content);
-  assert.match(r.content, /location = \/old%20page\.html \{ return 301 \/new-page; \}/);
+  assert.match(r.content, /location = "\/old page\.html" \{ return 301 \/new-page; \}/);
   assert.match(r.content, /location = \/gone \{ return 410; \}/);
   assert.match(r.content, /if \(\$request_uri = "\/blog\?id=7"\)/);
 });
@@ -125,10 +125,11 @@ test("export: cloudflare needs a host for paths", () => {
   assert.ok(without.skipped.some((s) => s.reason.includes("site_host")));
   const r = exportRules(sample, "cloudflare", 301, "example.com");
   console.log(r.content);
-  assert.match(r.content, /^source_url,target_url/);
-  assert.match(r.content, /example\.com\/old%20page\.html,https:\/\/example\.com\/new-page,301/);
+  assert.doesNotMatch(r.content, /source_url/); // Cloudflare rejects a header row
+  assert.match(r.content, /example\.com\/old%20page\.html,https:\/\/example\.com\/new-page,301,FALSE,FALSE,FALSE,FALSE/);
   assert.ok(r.skipped.some((s) => s.reason.includes("410")));
-  assert.equal(r.count, 3);
+  assert.ok(r.skipped.some((s) => s.reason.includes("query string")));
+  assert.equal(r.count, 2);
 });
 
 test("export: netlify, vercel, wordpress, shopify, csv", () => {
@@ -136,8 +137,8 @@ test("export: netlify, vercel, wordpress, shopify, csv", () => {
   assert.match(n.content, /\/blog id=7 https:\/\/example\.com\/blog\/post-seven 301!/);
   const v = JSON.parse(exportRules(sample, "vercel").content);
   assert.equal(v.redirects.length, 3);
-  assert.deepEqual(v.redirects[1].has, [{ type: "query", key: "id", value: "7" }]);
-  assert.equal(v.redirects[2].permanent, false);
+  assert.deepEqual(v.redirects[0].has, [{ type: "query", key: "id", value: { eq: "7" } }]);
+  assert.equal(v.redirects[2].statusCode, 302);
   const wp = exportRules(sample, "wordpress");
   assert.match(wp.content, /^source,target,regex,code\n/);
   const s = exportRules(sample, "shopify");
@@ -157,4 +158,111 @@ test("export: bad status and duplicates are skipped", () => {
   );
   assert.equal(r.count, 1);
   assert.equal(r.skipped.length, 2);
+});
+
+const flat = (list: Parameters<typeof checkChains>[0]) => {
+  const r = checkChains(list);
+  return { ...r, to: Object.fromEntries(r.flattened.map((f) => [f.from, f.to])) };
+};
+
+test("chains: moving to a new domain is not a loop", () => {
+  const full = flat([
+    { from: "https://old.com/a", to: "https://new.com/a" },
+    { from: "https://old.com/b", to: "https://new.com/a" },
+  ]);
+  assert.deepEqual(full.summary, { redirects: 2, chains: 0, loops: 0, self_redirects: 0, conflicts: 0 });
+  const paths = flat([{ from: "/a", to: "https://new.com/a" }, { from: "/b", to: "https://new.com/a" }]);
+  assert.deepEqual(paths.summary, { redirects: 2, chains: 0, loops: 0, self_redirects: 0, conflicts: 0 });
+  // Same path on two old sites: two redirects, not a conflict.
+  assert.equal(flat([{ from: "https://a.com/x", to: "/1" }, { from: "https://b.com/x", to: "/2" }]).summary.conflicts, 0);
+});
+
+test("chains: real chains across hosts and bare paths are found", () => {
+  const r = flat([
+    { from: "https://old.com/a", to: "https://new.com/b" },
+    { from: "https://new.com/b", to: "/c" },
+  ]);
+  assert.equal(r.summary.chains, 1);
+  assert.equal(r.to["https://old.com/a"], "https://new.com/c");
+  assert.equal(flat([{ from: "/a", to: "https://example.com/b" }, { from: "/b", to: "/c" }]).to["/a"], "/c");
+  assert.equal(flat([{ from: "https://x.com/a", to: "https://x.com/b" }, { from: "https://x.com/b", to: "https://x.com/a" }]).summary.loops, 1);
+});
+
+test("chains: extension, letter case, https and 410 redirects are kept", () => {
+  const r = flat([
+    { from: "/about.html", to: "/about" },
+    { from: "/Blog/Red", to: "/blog/red" },
+    { from: "/blog/red", to: "/shoes" },
+    { from: "http://example.com/p", to: "https://example.com/p" },
+    { from: "/gone", to: "", status: 410 },
+    { from: "/x", to: "/about" },
+  ]);
+  assert.equal(r.to["/about.html"], "/about");
+  assert.equal(r.to["/x"], "/about");
+  assert.equal(r.to["/Blog/Red"], "/shoes");
+  assert.equal(r.to["http://example.com/p"], "https://example.com/p");
+  assert.equal(r.flattened.find((f) => f.from === "/gone")?.status, 410);
+  assert.equal(r.summary.self_redirects + r.summary.loops + r.skipped.length, 0);
+});
+
+test("export: pages whose address did not change are left out", () => {
+  for (const f of ["apache", "nginx", "cloudflare", "netlify", "vercel", "wordpress", "shopify", "csv"] as const) {
+    const r = exportRules(
+      [
+        { from: "https://example.com/about", to: "https://example.com/about" },
+        { from: "/same", to: "/same" },
+        { from: "/a", to: "/b" },
+      ],
+      f, 301, "example.com",
+    );
+    assert.equal(r.count, 1, f);
+  }
+  // Moving the same path to another domain still needs its rule.
+  assert.equal(exportRules([{ from: "/about", to: "https://new.com/about" }], "apache", 301, "old.com").count, 1);
+  assert.equal(exportRules([{ from: "/about", to: "https://new.com/about" }], "apache", 301, "new.com").count, 0);
+});
+
+test("export: apache rules do not loop and escape references", () => {
+  const c = exportRules(
+    [
+      { from: "/blog", to: "/blog/" },
+      { from: "/Shop", to: "/shop" },
+      { from: "/x", to: "/new page" },
+      { from: "/y", to: "/z" },
+      { from: "/y?id=1", to: "/one" },
+      { from: "/old", to: "new.com/page" },
+    ],
+    "apache",
+  ).content;
+  assert.match(c, /\^blog\$ \/blog\/ /);
+  assert.doesNotMatch(c, /NC/);
+  assert.match(c, /\^x\/\?\$ \/new\\%20page \[R=301,L,NE\]/);
+  assert.ok(c.indexOf("/one") < c.indexOf("/z"));
+  assert.match(c, /https:\/\/new\.com\/page/);
+});
+
+test("export: netlify and vercel keep every query parameter", () => {
+  const list = [{ from: "/x?id=7&p=2", to: "/y", status: 308 }];
+  const net = exportRules(list, "netlify");
+  assert.match(net.content, /^\/x id=7 p=2 \/y 301!$/m);
+  assert.ok(net.notes.some((n) => n.includes("308")));
+  const item = JSON.parse(exportRules(list, "vercel").content).redirects[0];
+  assert.equal(item.has.length, 2);
+  assert.equal(item.statusCode, 308);
+  assert.equal(JSON.parse(exportRules([{ from: "/a:(b)", to: "/c" }], "vercel").content).redirects[0].source, "/a\\:\\(b\\)");
+});
+
+test("export: nginx stays valid with odd characters and several hosts", () => {
+  const r = exportRules(
+    [
+      { from: "https://a.com/x", to: "/1" },
+      { from: "https://b.com/x", to: "/2" },
+      { from: "/caf%C3%A9", to: "/café;$1" },
+      { from: "/a%0Adeny all;", to: "/b" },
+    ],
+    "nginx",
+  );
+  assert.equal(r.content.match(/location = \/x /g)?.length, 1);
+  assert.match(r.content, /location = \/café \{ return 301 \/caf%C3%A9%3B%241; \}/);
+  assert.doesNotMatch(r.content, /deny all/);
 });

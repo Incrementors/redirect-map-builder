@@ -12,43 +12,45 @@ export const LIMITS = {
 
 export interface ParsedUrl {
   raw: string;
-  host: string; // lowercased host, "" when the input was a bare path
+  host: string; // lowercased host without www, "" when the input was a bare path
+  origin: string; // scheme + host as given, "" when the input was a bare path
   path: string; // decoded, lowercased, no trailing slash (except "/")
   query: string; // "" or "?a=1"
   key: string; // host + path + query, used to detect duplicates
+  typedPath: string; // path as typed: case, encoding and trailing slash kept
 }
 
 const STRIP_EXTENSIONS = /\.(html?|php|aspx?|jsp|cfm|shtml)$/;
 const INDEX_FILES = /\/(index|default|home)$/;
+const HAS_SCHEME = /^[a-z][a-z0-9+.-]*:\/\//i;
 
 export function parseUrl(input: string): ParsedUrl | null {
   const raw = String(input ?? "").trim();
   if (!raw || raw.length > LIMITS.maxUrlLength) return null;
+  let origin = "";
   let host = "";
   let pathAndQuery = raw;
-  try {
-    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) {
-      const u = new URL(raw);
-      host = u.hostname.toLowerCase().replace(/^www\./, "");
+  const bareDomain =
+    /^[a-z0-9-]+(\.[a-z0-9-]+)+(\/|$)/i.test(raw) && !STRIP_EXTENSIONS.test(raw.split("/")[0].toLowerCase());
+  if (HAS_SCHEME.test(raw) || raw.startsWith("//") || bareDomain) {
+    try {
+      const u = new URL(HAS_SCHEME.test(raw) ? raw : raw.startsWith("//") ? "https:" + raw : "https://" + raw);
+      if (u.protocol !== "https:" && u.protocol !== "http:") return null;
+      origin = u.origin;
+      host = u.host.replace(/^www\./, "");
       pathAndQuery = u.pathname + u.search;
-    } else if (/^\/\//.test(raw)) {
-      const u = new URL("https:" + raw);
-      host = u.hostname.toLowerCase().replace(/^www\./, "");
-      pathAndQuery = u.pathname + u.search;
-    } else if (/^[a-z0-9-]+(\.[a-z0-9-]+)+(\/|$)/i.test(raw) && !raw.startsWith("/")) {
-      const u = new URL("https://" + raw);
-      host = u.hostname.toLowerCase().replace(/^www\./, "");
-      pathAndQuery = u.pathname + u.search;
+    } catch {
+      return null;
     }
-  } catch {
+  } else if (!raw.startsWith("/") && /\s/.test(raw)) {
     return null;
   }
-  if (pathAndQuery === raw && !raw.startsWith("/") && /\s/.test(raw)) return null;
-  const hashCut = pathAndQuery.split("#")[0];
-  const qIndex = hashCut.indexOf("?");
-  let path = qIndex >= 0 ? hashCut.slice(0, qIndex) : hashCut;
-  const query = qIndex >= 0 && hashCut.length > qIndex + 1 ? hashCut.slice(qIndex) : "";
-  if (!path.startsWith("/")) path = "/" + path;
+  const noHash = pathAndQuery.split("#")[0];
+  const qIndex = noHash.indexOf("?");
+  let typedPath = qIndex >= 0 ? noHash.slice(0, qIndex) : noHash;
+  const query = qIndex >= 0 && noHash.length > qIndex + 1 ? noHash.slice(qIndex) : "";
+  if (!typedPath.startsWith("/")) typedPath = "/" + typedPath;
+  let path = typedPath;
   try {
     path = decodeURI(path);
   } catch {
@@ -56,7 +58,7 @@ export function parseUrl(input: string): ParsedUrl | null {
   }
   path = path.toLowerCase().replace(/\/{2,}/g, "/");
   if (path.length > 1) path = path.replace(/\/+$/, "");
-  return { raw, host, path, query, key: host + path + query };
+  return { raw, host, origin, path, query, key: host + path + query, typedPath };
 }
 
 /** Path used for comparison: no extension, no index file. */
@@ -322,38 +324,78 @@ export interface ChainReport {
   };
 }
 
-/** Key used to compare a "from" with a "to": host is ignored when one side has none. */
-function chainKey(p: ParsedUrl): string {
-  return comparablePath(p.path) + p.query;
+interface Edge {
+  from: ParsedUrl;
+  to: ParsedUrl | null; // null for 410 (gone)
+  status: number;
 }
+
+const GONE = "(410 gone)";
+const pathKey = (p: ParsedUrl) => p.path + p.query;
 
 export function checkChains(redirects: Redirect[]): ChainReport {
   const skipped: { input: string; reason: string }[] = [];
+  const edges = new Map<string, Edge>();
   const conflicts = new Map<string, Set<string>>();
-  const edges = new Map<string, { from: ParsedUrl; to: ParsedUrl; status: number }>();
   const selfRedirects: string[] = [];
+  // Redirects that only change the scheme, www or letter case. They are real
+  // redirects, but would look like a page pointing at itself in `edges`.
+  const spelling = new Map<string, Edge>();
 
+  const parsed: Edge[] = [];
   for (const r of redirects) {
     const from = parseUrl(r?.from);
-    const to = parseUrl(r?.to);
-    if (!from || !to) {
+    const status = r?.status ?? 301;
+    const to = status === 410 ? null : parseUrl(r?.to);
+    if (!from || (status !== 410 && !to)) {
       skipped.push({ input: `${r?.from ?? ""} -> ${r?.to ?? ""}`.slice(0, 200), reason: "from or to is not a valid URL or path" });
       continue;
     }
-    const fk = chainKey(from);
-    const sameHost = !from.host || !to.host || from.host === to.host;
-    if (sameHost && fk === chainKey(to)) {
-      selfRedirects.push(from.raw);
-      continue;
+    parsed.push({ from, to, status });
+  }
+
+  // Which hosts do bare paths such as /about belong to? The hosts seen on the
+  // "from" side, if any. Otherwise any host, except one that a path is sent to
+  // unchanged (/a -> https://new.com/a): that is a move to another site.
+  const fromHosts = new Set(parsed.map((e) => e.from.host).filter(Boolean));
+  const movedTo = new Set<string>();
+  for (const { from, to } of parsed) if (!from.host && to?.host && pathKey(from) === pathKey(to)) movedTo.add(to.host);
+  const ownHost = (host: string) => (fromHosts.size ? fromHosts.has(host) : !movedTo.has(host));
+  const onlyHost = fromHosts.size === 1 ? [...fromHosts][0] : "";
+
+  const find = (host: string, p: ParsedUrl): Edge | undefined => {
+    const k = pathKey(p);
+    if (!host) return edges.get(k) ?? edges.get(onlyHost + k);
+    return edges.get(host + k) ?? (ownHost(host) ? edges.get(k) : undefined);
+  };
+
+  for (const e of parsed) {
+    const { from, to } = e;
+    const fk = from.host + pathKey(from);
+    if (to && pathKey(from) === pathKey(to)) {
+      const sameSite = !to.host || from.host === to.host || (!from.host && ownHost(to.host));
+      if (sameSite) {
+        const trim = (p: ParsedUrl) => p.typedPath.replace(/\/+$/, "");
+        const changed = (from.origin && to.origin && from.origin !== to.origin) || trim(from).toLowerCase() === trim(to).toLowerCase() && trim(from) !== trim(to);
+        if (changed) {
+          if (!spelling.has(from.raw)) spelling.set(from.raw, e);
+        } else {
+          selfRedirects.push(from.raw);
+        }
+        continue;
+      }
     }
     const existing = edges.get(fk);
-    if (existing && chainKey(existing.to) !== chainKey(to)) {
-      const set = conflicts.get(fk) ?? new Set([existing.to.raw]);
-      set.add(to.raw);
-      conflicts.set(fk, set);
-      continue; // first rule wins, as on most servers
+    if (!existing) {
+      edges.set(fk, e);
+      continue;
     }
-    if (!existing) edges.set(fk, { from, to, status: r.status ?? 301 });
+    const target = (x: Edge) => (x.to ? (x.to.host || from.host) + pathKey(x.to) : GONE);
+    if (target(existing) !== target(e)) {
+      const set = conflicts.get(fk) ?? new Set([existing.to?.raw ?? GONE]);
+      set.add(to?.raw ?? GONE);
+      conflicts.set(fk, set); // first rule wins, as on most servers
+    }
   }
 
   const chains: ChainReport["chains"] = [];
@@ -361,33 +403,45 @@ export function checkChains(redirects: Redirect[]): ChainReport {
   const loopKeys = new Set<string>();
   const flattened: Redirect[] = [];
 
-  for (const [fk, edge] of edges) {
-    const visited = [fk];
+  for (const edge of [...edges.values(), ...spelling.values()]) {
+    if (!edge.to) {
+      flattened.push({ from: edge.from.raw, to: "", status: edge.status });
+      continue;
+    }
+    const visited = new Set<Edge>([edge]);
     const hops: string[] = [];
-    let cur = edge;
+    let to: ParsedUrl = edge.to;
+    let host = edge.from.host;
+    let origin = edge.from.origin;
     let isLoop = false;
     while (true) {
-      hops.push(cur.to.raw);
-      const tk = chainKey(cur.to);
-      if (visited.includes(tk) || hops.length > 50) {
+      hops.push(to.raw);
+      if (to.host) {
+        host = to.host;
+        origin = to.origin;
+      }
+      const next = find(host, to);
+      if (!next?.to) break;
+      if (visited.has(next) || hops.length > 50) {
         isLoop = true;
         break;
       }
-      const next = edges.get(tk);
-      if (!next) break;
-      visited.push(tk);
-      cur = next;
+      visited.add(next);
+      to = next.to;
     }
     if (isLoop) {
-      const cycle = [...new Set(visited)].sort().join("|");
+      const cycle = [...visited].map((e) => e.from.key).sort().join("|");
       if (!loopKeys.has(cycle)) {
         loopKeys.add(cycle);
         loops.push([edge.from.raw, ...hops]);
       }
       continue;
     }
-    if (hops.length > 1) chains.push({ start: edge.from.raw, hops, final: hops[hops.length - 1] });
-    flattened.push({ from: edge.from.raw, to: hops[hops.length - 1], status: edge.status });
+    // A path reached by way of another site belongs to that site.
+    const leftSite = !to.host && host !== edge.from.host && (edge.from.host !== "" || !ownHost(host));
+    const final = leftSite ? origin + to.typedPath + to.query : to.raw;
+    if (hops.length > 1) chains.push({ start: edge.from.raw, hops, final });
+    flattened.push({ from: edge.from.raw, to: final, status: edge.status });
   }
 
   return {
@@ -401,7 +455,7 @@ export function checkChains(redirects: Redirect[]): ChainReport {
     flattened,
     skipped,
     summary: {
-      redirects: edges.size,
+      redirects: edges.size + spelling.size,
       chains: chains.length,
       loops: loops.length,
       self_redirects: selfRedirects.length,
@@ -435,45 +489,54 @@ export interface ExportResult {
   count: number;
 }
 
+/** Escape for a regular expression; spaces and quotes as \xNN so no quoting is needed. */
 function regexEscape(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\\/]/g, "\\$&");
+  return s
+    .replace(/[.*+?^${}()|[\]\\\/]/g, "\\$&")
+    .replace(/[ "]/g, (c) => "\\x" + c.charCodeAt(0).toString(16));
 }
 
-/** Path + query as typed (case kept), with spaces and quotes encoded. */
-function sourcePath(raw: string): { path: string; query: string } {
-  const p = parseUrl(raw)!;
-  let pathPart = raw;
-  try {
-    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) || raw.startsWith("//") || !raw.startsWith("/")) {
-      const u = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : raw.startsWith("//") ? "https:" + raw : "https://" + raw);
-      pathPart = u.pathname + u.search;
-    }
-  } catch {
-    pathPart = p.path + p.query;
-  }
-  pathPart = pathPart.split("#")[0];
-  const q = pathPart.indexOf("?");
-  const path = (q >= 0 ? pathPart.slice(0, q) : pathPart) || "/";
-  const query = q >= 0 ? pathPart.slice(q + 1) : "";
-  return { path: encodeSafe(path.startsWith("/") ? path : "/" + path), query };
-}
-
+/** Percent-encode whatever is not allowed in a URL; existing %XX stays as it is. */
 function encodeSafe(s: string): string {
-  return s.replace(/ /g, "%20").replace(/"/g, "%22").replace(/'/g, "%27");
+  return s.replace(/[\x00-\x20\x7f"'<>\\`{|}]|[^\x00-\x7f]+/g, (c) =>
+    [...new TextEncoder().encode(c)].map((b) => "%" + b.toString(16).toUpperCase().padStart(2, "0")).join(""),
+  );
 }
 
-/** Target as written: keep full URLs (cross-domain moves), encode spaces. */
+/** Servers compare rules with the decoded path (/old page, not /old%20page). */
+function decodePath(path: string): string {
+  try {
+    return decodeURIComponent(path);
+  } catch {
+    return path;
+  }
+}
+
+/** Target as written: full URLs stay full (cross-domain moves), paths start with "/". */
 function target(raw: string): string {
-  return encodeSafe(raw.trim());
+  const p = parseUrl(raw)!;
+  const hash = raw.includes("#") ? raw.trim().slice(raw.trim().indexOf("#")) : "";
+  return encodeSafe(p.origin + p.typedPath + p.query + hash);
 }
 
-function absolute(raw: string, baseHost?: string): string | null {
-  const p = parseUrl(raw);
-  if (!p) return null;
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw.trim())) return encodeSafe(raw.trim());
-  if (!baseHost) return null;
-  const { path, query } = sourcePath(raw);
-  return `https://${baseHost}${path}${query ? "?" + query : ""}`;
+function queryPairs(query: string): [string, string][] {
+  return query
+    .split("&")
+    .filter(Boolean)
+    .map((pair) => {
+      const i = pair.indexOf("=");
+      return i < 0 ? [pair, ""] : [pair.slice(0, i), pair.slice(i + 1)];
+    });
+}
+
+interface Rule {
+  from: string;
+  to: string;
+  status: number;
+  origin: string;
+  path: string; // decoded, as typed
+  urlPath: string; // encoded
+  query: string; // encoded, without "?"
 }
 
 export function exportRules(
@@ -484,8 +547,17 @@ export function exportRules(
 ): ExportResult {
   const notes: string[] = [];
   const skipped: { input: string; reason: string }[] = [];
-  const clean: { from: string; to: string; status: number; path: string; query: string }[] = [];
+  const clean: Rule[] = [];
   const seen = new Set<string>();
+  const ownHost = siteHost?.replace(/^www\./, "");
+
+  // What a rule can tell apart: plain CSV keeps the whole URL, Cloudflare the
+  // host and path, and every other format only the path and query string.
+  const site = (p: ParsedUrl): string => {
+    if (format === "csv") return p.origin;
+    if (format === "cloudflare") return p.origin.replace(/^https?:\/\//, "") || siteHost || "";
+    return "";
+  };
 
   for (const r of redirects) {
     const status = r?.status ?? defaultStatus;
@@ -499,55 +571,98 @@ export function exportRules(
       skipped.push({ input: `${r?.from ?? ""} -> ${r?.to ?? ""}`.slice(0, 200), reason: "from or to is not a valid URL or path" });
       continue;
     }
-    if (seen.has(from.key)) {
+    const path = decodePath(from.typedPath);
+    if (/[\x00-\x1f\x7f]/.test(path)) {
+      skipped.push({ input: from.raw, reason: "the address contains control characters" });
+      continue;
+    }
+    const query = encodeSafe(from.query.slice(1));
+    if (to && decodePath(to.typedPath) === path && encodeSafe(to.query.slice(1)) === query) {
+      const sameSite =
+        format === "csv" || format === "cloudflare"
+          ? !to.origin || site(from) === site(to)
+          : !to.host || to.host === (from.host || ownHost);
+      if (sameSite) {
+        const spelled = from.origin && to.origin && from.origin !== to.origin;
+        skipped.push({
+          input: from.raw,
+          reason: spelled
+            ? "only http/https or www changes; use one site-wide rule for that, a rule per page would loop"
+            : "the address did not change, so no redirect is needed",
+        });
+        continue;
+      }
+    }
+    const key = `${site(from)} ${path} ${query}`;
+    if (seen.has(key)) {
       skipped.push({ input: from.raw, reason: "this source appears more than once; the first rule was kept" });
       continue;
     }
-    seen.add(from.key);
-    const { path, query } = sourcePath(from.raw);
-    clean.push({ from: from.raw, to: status === 410 ? "" : target(r.to), status, path, query });
+    seen.add(key);
+    clean.push({
+      from: from.raw,
+      to: to ? target(r.to) : "",
+      status,
+      origin: from.origin,
+      path,
+      urlPath: encodeSafe(from.typedPath),
+      query,
+    });
   }
 
+  // Rules with a query string are more specific, so they must come first.
+  const specificFirst = [...clean.filter((r) => r.query), ...clean.filter((r) => !r.query)];
   const lines: string[] = [];
   let filename = "";
   let dropped = 0;
-  const drop = (x: { input: string; reason: string }) => {
+  const drop = (r: Rule, reason: string) => {
     dropped++;
-    skipped.push(x);
+    skipped.push({ input: r.from, reason });
   };
   const csvCell = (s: string) => (/[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s);
+  const withQuery = (r: Rule) => r.urlPath + (r.query ? "?" + r.query : "");
 
   switch (format) {
     case "apache": {
       filename = ".htaccess";
       lines.push("# Redirect Map Builder: paste above your existing rewrite rules", "RewriteEngine On");
-      for (const r of clean) {
-        if (r.query) {
-          lines.push(`RewriteCond %{QUERY_STRING} ^${regexEscape(r.query)}$ [NC]`);
-        }
-        const flag = r.status === 410 ? "[G,L]" : `[R=${r.status},L,NC${r.query ? ",QSD" : ""}]`;
-        const dest = r.status === 410 ? "-" : r.to;
-        lines.push(`RewriteRule ^${regexEscape(r.path.replace(/^\//, ""))}/?$ ${dest} ${flag}`);
+      const sources = new Set(clean.map((r) => `${r.path} ${r.query}`));
+      for (const r of specificFirst) {
+        if (r.query) lines.push(`RewriteCond %{QUERY_STRING} ^${regexEscape(r.query)}$`);
+        // Match with and without the trailing slash, unless the other form is
+        // the target or has its own rule.
+        const other = r.path.endsWith("/") ? r.path.slice(0, -1) : r.path + "/";
+        const toPath = r.to ? decodePath(parseUrl(r.to)!.typedPath) : "";
+        const exact = r.path !== "/" && (toPath === other || sources.has(`${other} ${r.query}`));
+        const pattern = regexEscape((exact ? r.path : r.path.replace(/\/$/, "")).slice(1)) + (exact ? "" : "/?");
+        // % and $ are references in a RewriteRule target, so they are escaped;
+        // NE stops Apache from encoding the target a second time.
+        const dest = r.status === 410 ? "-" : r.to.replace(/[%$]/g, "\\$&");
+        const flags = r.status === 410 ? "[G,L]" : `[R=${r.status},L,NE${r.query ? ",QSD" : ""}]`;
+        lines.push(`RewriteRule ^${pattern}$ ${dest} ${flags}`);
       }
-      notes.push("Rules match the exact path, with or without a trailing slash, ignoring case.");
+      notes.push("Rules match the exact path (upper and lower case matter), with or without a trailing slash.");
       break;
     }
     case "nginx": {
       filename = "redirects.conf";
       lines.push("# Redirect Map Builder: include inside your server { } block");
-      const withQuery = clean.filter((r) => r.query);
+      const action = (r: Rule) =>
+        r.status === 410 ? "return 410;" : `return ${r.status} ${r.to.replace(/\$/g, "%24").replace(/;/g, "%3B")};`;
       for (const r of clean.filter((x) => !x.query)) {
-        const action = r.status === 410 ? "return 410;" : `return ${r.status} ${r.to};`;
-        lines.push(`location = ${r.path} { ${action} }`);
+        const path = /[\s"'\\;{}#$]/.test(r.path) ? `"${r.path.replace(/["\\]/g, "\\$&")}"` : r.path;
+        lines.push(`location = ${path} { ${action(r)} }`);
       }
-      if (withQuery.length) {
+      const queries = clean.filter((r) => r.query);
+      if (queries.length) {
         lines.push("", "# Sources with a query string match on the full request URI");
-        for (const r of withQuery) {
-          const action = r.status === 410 ? "return 410;" : `return ${r.status} ${r.to};`;
-          lines.push(`if ($request_uri = "${r.path}?${r.query}") { ${action} }`);
+        for (const r of queries) {
+          if (withQuery(r).includes("$")) drop(r, "Nginx cannot match a $ in a query-string rule; add this one by hand");
+          else lines.push(`if ($request_uri = "${withQuery(r)}") { ${action(r)} }`);
         }
         notes.push("Query-string sources use if ($request_uri = ...) lines, which belong in the server block.");
       }
+      notes.push("Nginx matches the exact path, so list /page and /page/ separately if both were in use.");
       break;
     }
     case "cloudflare": {
@@ -557,50 +672,63 @@ export function exportRules(
       }
       for (const r of clean) {
         if (r.status === 410) {
-          drop({ input: r.from, reason: "Cloudflare Bulk Redirects cannot return 410; use a WAF rule instead" });
+          drop(r, "Cloudflare Bulk Redirects cannot return 410; use a WAF rule instead");
           continue;
         }
-        const src = absolute(r.from, siteHost);
-        const dst = absolute(r.to, siteHost);
-        if (!src || !dst) {
-          drop({ input: r.from, reason: "needs a full URL; pass site_host" });
+        if (r.query) {
+          drop(r, "Cloudflare Bulk Redirects cannot match a query string; use a Single Redirect rule instead");
           continue;
         }
-        lines.push([src.replace(/^https?:\/\//, ""), dst, r.status, "FALSE", "FALSE", "TRUE", "FALSE"].join(","));
+        const origin = r.origin || (siteHost ? `https://${siteHost}` : "");
+        if (!origin) {
+          drop(r, "needs a full URL; pass site_host");
+          continue;
+        }
+        const src = origin.replace(/^https?:\/\//, "") + r.urlPath;
+        const dst = r.to.startsWith("/") ? origin + r.to : r.to;
+        lines.push([csvCell(src), csvCell(dst), r.status, "FALSE", "FALSE", "FALSE", "FALSE"].join(","));
       }
-      lines.unshift("source_url,target_url,status_code,preserve_query_string,include_subdomains,subpath_matching,preserve_path_suffix");
+      notes.push("The file has no header row because Cloudflare does not accept one. Each rule matches only its own page, not the pages below it.");
       break;
     }
     case "netlify": {
       filename = "_redirects";
-      for (const r of clean) {
-        if (r.query) {
-          const [k, v] = r.query.split("&")[0].split("=");
-          lines.push(`${r.path} ${k}=${v ?? ""} ${r.status === 410 ? "/404" : r.to} ${r.status === 410 ? "410!" : r.status + "!"}`);
-        } else {
-          lines.push(`${r.path} ${r.status === 410 ? "/404" : r.to} ${r.status === 410 ? "410!" : r.status + "!"}`);
+      for (const r of specificFirst) {
+        if (/\*|\/:/.test(r.path)) {
+          drop(r, "Netlify reads * and /: as wildcards; add this one by hand");
+          continue;
         }
+        if (r.to.startsWith("/") && !r.query && parseUrl(r.to)!.typedPath.replace(/\/$/, "") === r.urlPath.replace(/\/$/, "")) {
+          drop(r, "Netlify treats /page and /page/ as the same address, so this rule would loop");
+          continue;
+        }
+        const status = r.status === 307 ? 302 : r.status === 308 ? 301 : r.status;
+        const params = queryPairs(r.query).map(([k, v]) => `${k}=${v}`);
+        lines.push([r.urlPath, ...params, status === 410 ? "/404" : r.to, `${status}!`].join(" "));
+      }
+      if (clean.some((r) => r.status === 307 || r.status === 308)) {
+        notes.push("Netlify redirects use 301 and 302, so 308 was written as 301 and 307 as 302.");
       }
       notes.push("Rules end in ! so they apply even when a file still exists at the old path.");
       break;
     }
     case "vercel": {
       filename = "vercel.json";
-      const items = clean
-        .filter((r) => {
-          if (r.status === 410) drop({ input: r.from, reason: "vercel.json redirects cannot return 410" });
-          return r.status !== 410;
-        })
-        .map((r) => {
-          const item: Record<string, unknown> = { source: r.path, destination: r.to };
-          if (r.query) {
-            const [k, v] = r.query.split("&")[0].split("=");
-            item.has = [{ type: "query", key: k, value: v ?? "" }];
-          }
-          if (r.status === 301 || r.status === 308) item.permanent = true;
-          else if (r.status === 302 || r.status === 307) item.permanent = false;
-          return item;
-        });
+      const items: Record<string, unknown>[] = [];
+      for (const r of specificFirst) {
+        if (r.status === 410) {
+          drop(r, "vercel.json redirects cannot return 410");
+          continue;
+        }
+        const pattern = (s: string) => s.replace(/[()*+?:{}\\]/g, "\\$&");
+        const item: Record<string, unknown> = {
+          source: pattern(r.urlPath),
+          destination: r.to.replace(/^(https?:\/\/[^/]*)?(.*)$/s, (_, o = "", rest) => o + rest.replace(/:/g, "%3A")),
+          statusCode: r.status,
+        };
+        if (r.query) item.has = queryPairs(r.query).map(([key, v]) => ({ type: "query", key, value: { eq: decodePath(v) } }));
+        items.push(item);
+      }
       lines.push(JSON.stringify({ redirects: items }, null, 2));
       if (items.length > 2048) notes.push("Vercel allows up to 2,048 redirects in vercel.json; split the rest into middleware or bulk redirects.");
       break;
@@ -608,9 +736,7 @@ export function exportRules(
     case "wordpress": {
       filename = "redirection-import.csv";
       lines.push("source,target,regex,code");
-      for (const r of clean) {
-        lines.push([csvCell(r.path + (r.query ? "?" + r.query : "")), csvCell(r.to), "0", String(r.status)].join(","));
-      }
+      for (const r of clean) lines.push([csvCell(withQuery(r)), csvCell(r.to), "0", String(r.status)].join(","));
       notes.push("For the free Redirection plugin: Tools > Import > CSV.");
       break;
     }
@@ -619,10 +745,10 @@ export function exportRules(
       lines.push("Redirect from,Redirect to");
       for (const r of clean) {
         if (r.status === 410) {
-          drop({ input: r.from, reason: "Shopify URL redirects cannot return 410" });
+          drop(r, "Shopify URL redirects cannot return 410");
           continue;
         }
-        lines.push([csvCell(r.path + (r.query ? "?" + r.query : "")), csvCell(r.to)].join(","));
+        lines.push([csvCell(withQuery(r)), csvCell(r.to)].join(","));
       }
       notes.push("Shopify: Online Store > Navigation > URL Redirects > Import. Shopify always uses 301.");
       break;

@@ -60,6 +60,18 @@ const exp = await client.callTool({
 console.log("--- export_redirect_rules (nginx) ---\n" + text(exp) + "\n");
 check(/location = \/a \{ return 301 \/c; \}/.test(text(exp)), "export_redirect_rules writes nginx rules");
 
+const move = await client.callTool({
+  name: "check_redirect_chains",
+  arguments: { redirects: [{ from: "https://old.com/a", to: "https://new.com/a" }, { from: "/about.html", to: "/about" }] },
+});
+check(/no chains, loops/.test(text(move)), "a domain move is not reported as a loop");
+
+const cf = await client.callTool({
+  name: "export_redirect_rules",
+  arguments: { redirects: [{ from: "/a", to: "/b" }, { from: "/same", to: "/same" }], format: "cloudflare", site_host: "example.com" },
+});
+check(cf.structuredContent.content === "example.com/a,https://example.com/b,301,FALSE,FALSE,FALSE,FALSE\n", "cloudflare file has no header and skips unchanged pages");
+
 const bad = await client.callTool({
   name: "export_redirect_rules",
   arguments: { redirects: [{ from: "/a", to: "/b" }], format: "csv", default_status: 200 },

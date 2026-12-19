@@ -17,7 +17,7 @@ interface Env {
   PUBLIC_URL?: string;
 }
 
-const VERSION = "0.1.0";
+const VERSION = "0.2.0";
 const MAX_ROWS_SHOWN = 300;
 
 const readOnly = (title: string) => ({
@@ -115,7 +115,8 @@ function buildServer(): McpServer {
         .join("\n\n");
       const next =
         "\n\nNext step: confirm or edit the matches, then pass them to export_redirect_rules " +
-        "(as from/to pairs) to get a ready-to-paste file, or to check_redirect_chains together with any redirects the site already has.";
+        "(as from/to pairs) to get a ready-to-paste file, or to check_redirect_chains together with any redirects the site already has. " +
+        "Pages whose address did not change need no redirect; export_redirect_rules leaves them out.";
       return {
         ...text(`${header}\n\n${body}${skippedBlock(r.skipped)}${next}`),
         structuredContent: { summary: r.summary, rows: r.rows },
@@ -169,7 +170,7 @@ function buildServer(): McpServer {
       if (!ok)
         parts.push(
           `Cleaned list (${r.flattened.length} redirects, each pointing at its final page):\n` +
-            r.flattened.slice(0, MAX_ROWS_SHOWN).map((f) => `${f.from} -> ${f.to} (${f.status})`).join("\n") +
+            r.flattened.slice(0, MAX_ROWS_SHOWN).map((f) => (f.status === 410 ? `${f.from} (410 gone)` : `${f.from} -> ${f.to} (${f.status})`)).join("\n") +
             (r.flattened.length > MAX_ROWS_SHOWN ? `\n...and ${r.flattened.length - MAX_ROWS_SHOWN} more (all are in the structured result)` : ""),
         );
       return {
@@ -200,7 +201,7 @@ function buildServer(): McpServer {
         site_host: z
           .string()
           .optional()
-          .describe("The site's domain, e.g. example.com. Needed only for the cloudflare format when sources are paths."),
+          .describe("The domain the redirects run on, e.g. example.com. Needed for the cloudflare format when sources are paths; for other formats it helps spot redirects that point at themselves."),
       }),
       annotations: readOnly("Export redirects as server rules"),
     },
